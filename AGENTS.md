@@ -1,0 +1,95 @@
+# AGENTS.md — RESTNet
+
+Guidance for AI agents and new contributors working on this repository.
+
+## What this is
+
+**RESTNet** (`net.ideaconsult.restnet:restnet`) is a skeleton REST application framework
+built on Restlet 2.0-M6, extracted from the AMBIT `ambit-rest` module (LGPL-3). It layers
+HTTP resources, representation convertors, and task management on top of
+**modbcum**'s streaming JDBC processors/reporters. Downstream AMBIT services build on it.
+
+## Layout and build
+
+Maven multi-module, parent POM at the repo root. Modules:
+
+| Module | Content |
+|---|---|
+| `restnet-i` | Interfaces (tasks, `ICallableTask`, `ITaskResult`) |
+| `restnet-c` | Core: resources, `RepresentationConvertor`/`StringConvertor`, task machinery |
+| `restnet-rdf` | RDF/Jena representation support |
+| `restnet-a` | AAA: OpenSSO/OpenAM users and policies |
+| `restnet-db` | DB-backed resources: `QueryResource`, convertors, `DBConnection`, local AA (`DBVerifier`) |
+| `restnet-u`, `restnet-userdb` | Local user support (resources + user database) |
+| `restnet-sparql` | SPARQL endpoint |
+| `restnet-app`, `restnet-b` | Application assembly |
+
+Build: `mvn -DskipTests compile` (source/target 1.7; surefire is configured `skip=true`).
+
+**modbcum dependency**: version is set once, in the parent POM property
+`modbcum.version`. Only `restnet-c` (modbcum-i, -r) and `restnet-db`
+(modbcum-c, -r, -q) declare modbcum artifacts, all via `${modbcum.version}`.
+
+## Findings from the modbcum 1.1.0-SNAPSHOT review (2026-07-11)
+
+modbcum 1.1.0-SNAPSHOT fixed connection/statement leaks (`UpdateExecutor` statement
+leak; `QueryAbstractReporter` footer-vs-cleanup connection leak). Compatibility review
+against this codebase, full reactor compile verified:
+
+- **Only the `modbcum.version` property bump is required — no source changes.**
+- All `QueryReporter` subclasses here (`UserJSONReporter`, `QueryHTMLReporter`,
+  `QueryURIReporter`, `QueryRDFReporter`, `AbstractJSONReporter`, …) override only
+  `header`/`footer`/`processItem`, so they inherit the fixed `process()` lifecycle.
+  `TaskCreator` overrides `process()` but delegates to `super.process()` — also covered.
+- No class here extends `QueryExecutor`/`UpdateExecutor`; the statement-closing fix
+  applies transparently to `CallableDBUpdateTask` and `DBVerifier`.
+- Behavioral note: `footer()` exceptions no longer propagate out of reporter
+  `process()`. `OutputWriterConvertor`/`OutputStreamConvertor` already treated them as
+  best-effort and close the reporter in their own `finally`, so nothing here observes
+  the difference.
+
+## Connection lifecycle architecture (know before touching)
+
+- **`QueryResource.getRepresentation()`** checks a c3p0 connection out at
+  request-handling time, hands it to the reporter, and returns a Restlet
+  `OutputRepresentation`. The connection is released only later, inside
+  `Representation.write()` — `OutputWriterConvertor.write()` calls
+  `getReporter().close()` in its `finally`. Every `catch` branch in
+  `getRepresentation()` closes reporter + connection before rethrowing.
+- **Known hazard**: if Restlet never invokes `write()` on the returned representation
+  (client gone before streaming starts, discarded representation), the checked-out
+  connection is stranded. No c3p0 `unreturnedConnectionTimeout` is configured anywhere
+  as a safety net. Keep this pattern in mind when adding resources; don't hold a
+  connection in objects whose lifecycle Restlet controls unless a close path is
+  guaranteed.
+- **`DBVerifier.verify()`** (login, runs per request) opens and closes its own pooled
+  connection per attempt. Optional cleanup: it calls `rs.close()` but not
+  `executor.closeResults(rs)`, so the prepared statement is only reclaimed at c3p0
+  check-in. Works, but `closeResults` would be deterministic.
+- **`CallableDBUpdateTask.doCall()`** owns its connection: commit/rollback, then
+  `exec.close()` + `connection.close()` in `finally`. Follow this shape for new tasks.
+
+## Build environment hazards (apply to modbcum too)
+
+- **Do not build release artifacts from an IDE-open working tree.** The VS Code Java
+  extension points its own (ECJ) compiler output at `target/classes` via generated
+  `.classpath` files and asynchronously overwrites Maven's freshly compiled classes
+  with broken ones (unresolved cross-module types, superclasses erased to `Object`).
+  This produced phantom "cannot access Reporter" / "not an IProcessor" compile errors
+  during the review. Close the IDE, or copy the tree elsewhere (excluding `target`,
+  `.settings`, `.classpath`, `.project`) before `mvn package`/`install`/`deploy`.
+  Run `mvn clean` before trusting any in-place build.
+- **Releases need the Java 8 toolchain.** `maven-jar-plugin 2.6` crashes on JDK 11+
+  ("Index 1 out of bounds" in JarArchiver) during `package`/`install`; `compile` is
+  fine on modern JDKs. Do not bump plugins/dependencies unprompted.
+- **The `maven-restlet` repository returns HTML 200 pages for missing artifacts**,
+  which Maven caches as invalid metadata (see repeated
+  `maven-metadata-maven-restlet.xml is invalid` warnings). First-time SNAPSHOT
+  resolution can fail spuriously; check the local repo for HTML-content files when
+  resolution behaves strangely.
+
+## Conventions
+
+- Formatting is inconsistent across files (tabs vs. spaces); match the file you edit,
+  never reformat wholesale in a functional change.
+- IDE metadata and `target/` do not belong in commits.
