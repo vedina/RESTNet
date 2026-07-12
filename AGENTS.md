@@ -63,8 +63,8 @@ against this codebase, full reactor compile verified:
   by the caller and only lent to a processor, set `closeConnection = false` so the
   processor never closes it. `DbEnroller`, `CallableQueryProcessor`, and `PolicyAuthorizer`
   all do this; follow that when a connection outlives (or is shared beyond) one processor.
-  `DBVerifier` is the exception (keeps the default `true` on a reused field executor) and
-  relies entirely on `setConnection` staying tolerant of the previous connection.
+  `DBVerifier` now does too (see below); the connection is owned by `verify()`'s
+  try/finally, not by the reused executor.
 - **`QueryResource.getRepresentation()`** checks a c3p0 connection out at
   request-handling time, hands it to the reporter, and returns a Restlet
   `OutputRepresentation`. The connection is released only later, inside
@@ -77,10 +77,16 @@ against this codebase, full reactor compile verified:
   as a safety net. Keep this pattern in mind when adding resources; don't hold a
   connection in objects whose lifecycle Restlet controls unless a close path is
   guaranteed.
-- **`DBVerifier.verify()`** (login, runs per request) opens and closes its own pooled
-  connection per attempt. Optional cleanup: it calls `rs.close()` but not
-  `executor.closeResults(rs)`, so the prepared statement is only reclaimed at c3p0
-  check-in. Works, but `closeResults` would be deterministic.
+- **`DBVerifier.verify()` is `synchronized` — keep it that way.** The verifier is a
+  singleton shared across request threads (Restlet wires it once; AMBIT's `UserRouter`
+  sets one anonymous `DBVerifier` per app), and `verify()` mutates the shared `query` and
+  `executor` fields. Without synchronization, concurrent `/provider/` logins race on those
+  fields and can cross-contaminate identifier/secret and connection — an auth-correctness
+  bug. It opens a pooled connection per retry, and in `finally` releases deterministically
+  with `executor.closeResults(rs)` → `executor.setConnection(null)` → `connection.close()`.
+  (The sibling `DbEnroller.enrole()` is synchronized for the same reason.) If you ever make
+  this lock-free, do it by removing the shared fields (per-call query + local executor),
+  not by dropping the guard.
 - **`CallableDBUpdateTask.doCall()`** owns its connection: commit/rollback, then
   `exec.close()` + `connection.close()` in `finally`. Follow this shape for new tasks.
 

@@ -2,6 +2,7 @@ package net.idea.restnet.db.aalocal;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
+import java.util.logging.Level;
 
 import org.restlet.Context;
 import org.restlet.security.SecretVerifier;
@@ -29,66 +30,60 @@ public class DBVerifier<Q extends AbstractAuth> extends SecretVerifier {
 		this.config = configfile;
 		this.query = query == null ? new UserAuth() : query;
 		this.query.setDatabaseName(dbName);
+		// the connection is owned by verify()'s try/finally, not the executor
+		executor.setCloseConnection(false);
 	}
 
 	protected boolean processQueryResult(String identifier) {
 		return identifier != null;
 	}
+	/**
+	 * A single verifier instance is shared across request threads by Restlet,
+	 * and this method mutates the shared {@link #query} and {@link #executor}.
+	 * It must therefore be synchronized: without it two concurrent logins can
+	 * cross-contaminate identifier/secret and connection, which for an auth
+	 * component is a correctness/security bug (the sibling
+	 * {@code DbEnroller.enrole()} is synchronized for the same reason).
+	 */
 	@Override
-	public boolean verify(String identifier, char[] inputSecret) {
-		if (inputSecret == null) return false;
+	public synchronized boolean verify(String identifier, char[] inputSecret) {
+		if (inputSecret == null)
+			return false;
+		query.setFieldname(identifier);
+		query.setValue(new String(inputSecret));
 		int maxRetry = 3;
-		Connection c = null;
-		ResultSet rs = null;
-		try {
-			query.setFieldname(identifier);
-			query.setValue(new String(inputSecret));
-			DBConnection dbc;
-			for (int i = 0; i < maxRetry; i++) {
-				dbc = new DBConnection(context, getConfigFile());
+		for (int i = 0; i < maxRetry; i++) {
+			Connection c = null;
+			ResultSet rs = null;
+			try {
+				DBConnection dbc = new DBConnection(context, getConfigFile());
+				c = dbc.getConnection();
+				executor.setConnection(c);
+				rs = executor.process(query);
+				boolean ok = false;
+				if (rs.next())
+					ok = processQueryResult(query.getObject(rs));
+				return ok;
+			} catch (Exception x) {
+				Context.getCurrentLogger().log(Level.WARNING, "Authentication query failed", x);
+			} finally {
+				// executor does not own the connection (see constructor):
+				// release its statement/result set deterministically, detach
+				// it, then return the connection to the pool.
 				try {
-					c = dbc.getConnection();
-					executor.setConnection(c);
-					rs = executor.process(query);
-					boolean ok = false;
-					while (rs.next()) {
-						ok = processQueryResult(query.getObject(rs));
-						break;
-					}
-					return ok;
+					executor.closeResults(rs);
 				} catch (Exception x) {
-					x.printStackTrace();
-				} finally {
-					try {
-						rs.close();
-						rs = null;
-					} catch (Exception x) {
-					}
-					;
-					try {
+				}
+				try {
+					executor.setConnection(null);
+				} catch (Exception x) {
+				}
+				try {
+					if (c != null)
 						c.close();
-						c = null;
-					} catch (Exception x) {
-					}
-					;
+				} catch (Exception x) {
 				}
 			}
-			return false;
-		} catch (Exception x) {
-			x.printStackTrace();
-		} finally {
-			try {
-				if (rs != null)
-					rs.close();
-			} catch (Exception x) {
-			}
-			;
-			try {
-				if (c != null)
-					c.close();
-			} catch (Exception x) {
-			}
-			;
 		}
 		return false;
 	}
