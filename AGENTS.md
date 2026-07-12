@@ -50,6 +50,21 @@ against this codebase, full reactor compile verified:
 
 ## Connection lifecycle architecture (know before touching)
 
+- **Executors/reporters are long-lived fields, connections are per-request.**
+  `DBVerifier` and `DbEnroller` each hold one `QueryExecutor` as a field and, on every
+  auth/enrolment, do `setConnection(c)` → `process(query)` → release. The same executor
+  therefore sees a new pooled connection on every request. This is the core reuse pattern
+  modbcum's `setConnection` is written to tolerate: re-pointing at a fresh connection while
+  still holding a stale or already-closed previous one must **not** throw — a failed close
+  of the previous connection is logged and swallowed, never surfaced. Do not add a throw
+  to that path; it would abort the re-point over a stale connection even when the new one
+  is valid.
+- **Mark shared/lent connections `setCloseConnection(false)`.** When a connection is owned
+  by the caller and only lent to a processor, set `closeConnection = false` so the
+  processor never closes it. `DbEnroller`, `CallableQueryProcessor`, and `PolicyAuthorizer`
+  all do this; follow that when a connection outlives (or is shared beyond) one processor.
+  `DBVerifier` is the exception (keeps the default `true` on a reused field executor) and
+  relies entirely on `setConnection` staying tolerant of the previous connection.
 - **`QueryResource.getRepresentation()`** checks a c3p0 connection out at
   request-handling time, hands it to the reporter, and returns a Restlet
   `OutputRepresentation`. The connection is released only later, inside
@@ -71,14 +86,14 @@ against this codebase, full reactor compile verified:
 
 ## Build environment hazards (apply to modbcum too)
 
-- **Do not build release artifacts from an IDE-open working tree.** The VS Code Java
-  extension points its own (ECJ) compiler output at `target/classes` via generated
-  `.classpath` files and asynchronously overwrites Maven's freshly compiled classes
-  with broken ones (unresolved cross-module types, superclasses erased to `Object`).
-  This produced phantom "cannot access Reporter" / "not an IProcessor" compile errors
-  during the review. Close the IDE, or copy the tree elsewhere (excluding `target`,
-  `.settings`, `.classpath`, `.project`) before `mvn package`/`install`/`deploy`.
-  Run `mvn clean` before trusting any in-place build.
+- **Keep the IDE's JDK aligned with the build (Java 8/11).** The corruption of
+  `target/classes` seen during the review — Maven-compiled classes replaced by broken
+  ones (unresolved cross-module types, superclasses erased to `Object`), producing
+  phantom "cannot access Reporter" / "not an IProcessor" errors — came from the IDE's
+  Java tooling compiling into the same `target/classes` with a much newer JDK than the
+  Java-8 build. With the IDE pinned to JDK 11 this is resolved. If odd cross-module
+  compile errors ever reappear, run `mvn clean` and rebuild, or build in a copy outside
+  the IDE tree (excluding `target`, `.settings`, `.classpath`, `.project`).
 - **Releases need the Java 8 toolchain.** `maven-jar-plugin 2.6` crashes on JDK 11+
   ("Index 1 out of bounds" in JarArchiver) during `package`/`install`; `compile` is
   fine on modern JDKs. Do not bump plugins/dependencies unprompted.
