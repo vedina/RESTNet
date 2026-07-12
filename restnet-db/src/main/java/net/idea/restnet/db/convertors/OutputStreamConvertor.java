@@ -66,6 +66,25 @@ public class OutputStreamConvertor<T, Q extends IQueryRetrieval<T>> extends
 		    }
 		}
 	    }
+
+	    @Override
+	    public void release() {
+		// Safety net: if the entity is discarded without write() ever running
+		// (client gone before streaming, HEAD, 304, ...), the checked-out
+		// connection would otherwise never be returned to the pool. close()
+		// is idempotent, so a normal write() having already closed it is fine.
+		try {
+		    if (getReporter() != null)
+			getReporter().close();
+		} catch (Exception x) {
+		} finally {
+		    try {
+			setReporter(null);
+		    } catch (Exception x) {
+		    }
+		    super.release();
+		}
+	    }
 	};
 	setDisposition(rep);
 	return rep;

@@ -24,7 +24,7 @@ Maven multi-module, parent POM at the repo root. Modules:
 | `restnet-sparql` | SPARQL endpoint |
 | `restnet-app`, `restnet-b` | Application assembly |
 
-Build: `mvn -DskipTests compile` (source/target 1.7; surefire is configured `skip=true`).
+Build: `mvn -DskipTests compile` (source/target 1.8; surefire is configured `skip=true`).
 
 **modbcum dependency**: version is set once, in the parent POM property
 `modbcum.version`. Only `restnet-c` (modbcum-i, -r) and `restnet-db`
@@ -71,12 +71,20 @@ against this codebase, full reactor compile verified:
   `Representation.write()` — `OutputWriterConvertor.write()` calls
   `getReporter().close()` in its `finally`. Every `catch` branch in
   `getRepresentation()` closes reporter + connection before rethrowing.
-- **Known hazard**: if Restlet never invokes `write()` on the returned representation
-  (client gone before streaming starts, discarded representation), the checked-out
-  connection is stranded. No c3p0 `unreturnedConnectionTimeout` is configured anywhere
-  as a safety net. Keep this pattern in mind when adding resources; don't hold a
-  connection in objects whose lifecycle Restlet controls unless a close path is
-  guaranteed.
+- **Streaming convertors release on `write()` or `release()`.** The two convertors that
+  keep the connection checked out until streaming — `OutputWriterConvertor` and
+  `OutputStreamConvertor` — close the reporter (and thus the connection) in `write()`'s
+  `finally` on the normal path, and **also** override `OutputRepresentation.release()` as
+  a backstop: if Restlet discards the entity without ever calling `write()` (client gone
+  before streaming, HEAD, 304, …), `release()` still returns the connection to the pool.
+  `close()` is idempotent, so the two paths don't double-return. The object/RDF convertors
+  (`AbstractObjectConvertor`, `RDFJenaConvertor`) build fully in memory and close the
+  reporter synchronously in `process()`, so they never hold a connection into `write()`.
+  Residual gap: if Restlet neither writes nor releases the entity (a hard abort), the
+  connection is still stranded — a c3p0 `unreturnedConnectionTimeout` would be the only
+  true last-resort backstop, but it is blunt (must exceed the longest legitimate download)
+  and is currently unset. When adding a streaming convertor, follow the same
+  `write()`-finally + `release()` pattern.
 - **`DBVerifier.verify()` is `synchronized` — keep it that way.** The verifier is a
   singleton shared across request threads (Restlet wires it once; AMBIT's `UserRouter`
   sets one anonymous `DBVerifier` per app), and `verify()` mutates the shared `query` and
